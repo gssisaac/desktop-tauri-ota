@@ -65,13 +65,7 @@ Loaded from repo `.env`, `.env.local`, and gitignored `.ota/credentials.env` (ma
 | `{__APP_SLUG_UPPER___OTA_PRIVATE_KEY_HEX}` | Ed25519 signing seed (64 hex chars) |
 | `{__APP_SLUG_UPPER___MIN_APP_VERSION}` | Oldest launcher allowed to install bundle |
 
-On first `pnpm release:ota`, a keypair may be generated and `desktop/src-tauri/src/crypto.rs` updated — **rebuild the launcher** after key changes.
-
-Generate keys manually:
-
-```bash
-node -e "const {generateKeyPairSync}=require('crypto');const {privateKey,publicKey}=generateKeyPairSync('ed25519');const sk=privateKey.export({type:'pkcs8',format:'der'}).slice(-32);const pk=publicKey.export({type:'spki',format:'der'}).slice(-32);console.log('PRIVATE='+sk.toString('hex'));console.log('PUBLIC='+pk.toString('hex'));"
-```
+Before the first release run `node scripts/create-ota-key.mjs`, and `node scripts/create-ota-key.mjs --windows` for Windows (both on the Mac). It makes the key, stores it in envault and writes the public half into `crypto.rs`; if envault cannot store it, no key is made. After that `pnpm release:ota` only ever reads the key and stops without it. On another machine: `envault restore`.
 
 ## Release commands
 

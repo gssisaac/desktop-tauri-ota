@@ -1,9 +1,9 @@
 /**
- * OTA signing credentials: load, validate against crypto.rs, bootstrap into .ota/credentials.env
+ * OTA signing credentials: load from .ota/credentials.env and check against crypto.rs
  * (.ota/credentials-windows.env on Windows: Windows bundles have their own key and constant).
  */
-import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { envVar } from './app-config.mjs';
@@ -16,9 +16,6 @@ const cryptoRsPath = join(root, 'desktop', 'src-tauri', 'src', 'crypto.rs');
 const PRIVATE_KEY_VAR = isWindows
   ? envVar('OTA_WINDOWS_PRIVATE_KEY_HEX')
   : envVar('OTA_PRIVATE_KEY_HEX');
-const PUBLIC_KEY_VAR = isWindows
-  ? envVar('OTA_WINDOWS_PUBLIC_KEY_HEX')
-  : envVar('OTA_PUBLIC_KEY_HEX');
 /** The crypto.rs `OTA_PUBLIC_KEY_HEX` constant for this platform's `#[cfg(...)]`. */
 const EMBEDDED_KEY = new RegExp(
   String.raw`(#\[cfg\(${isWindows ? 'windows' : String.raw`not\(windows\)`}\)\]\s*pub const OTA_PUBLIC_KEY_HEX:\s*&str\s*=\s*\n\s*")([0-9a-fA-F]{64})(")`,
@@ -88,88 +85,28 @@ export function publicKeyHexFromSeed(seedHex) {
   return Buffer.from(spki).subarray(-32).toString('hex');
 }
 
-function writeCredentialsFile(privateKeyHex, publicKeyHex) {
-  mkdirSync(dirname(credentialsPath), { recursive: true });
-  const body = `# Auto-managed by pnpm release:ota — do not commit (gitignored)
-${PRIVATE_KEY_VAR}=${privateKeyHex}
-${PUBLIC_KEY_VAR}=${publicKeyHex}
-`;
-  writeFileSync(credentialsPath, body, { mode: 0o600 });
-}
-
-export function writeEmbeddedPublicKeyHex(publicKeyHex) {
-  const normalized = publicKeyHex.toLowerCase();
-  let source = readFileSync(cryptoRsPath, 'utf8');
-  const next = source.replace(EMBEDDED_KEY, `$1${normalized}$3`);
-  if (next === source) {
-    throw new Error('Failed to update OTA_PUBLIC_KEY_HEX in crypto.rs');
-  }
-  writeFileSync(cryptoRsPath, next, 'utf8');
-}
-
-function generateKeyPairHex() {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-  const seed = privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32);
-  const pub = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
-  return {
-    privateKeyHex: seed.toString('hex'),
-    publicKeyHex: pub.toString('hex'),
-  };
-}
-
 /**
- * Returns 64-char hex Ed25519 seed. Creates .ota/credentials.env (credentials-windows.env on
- * Windows) on first use when needed.
+ * The 64-char hex Ed25519 seed that signs this platform's bundles, from the environment or `.ota/`.
+ *
+ * It is never made here, and crypto.rs is never rewritten to fit a key. Installed launchers accept
+ * only the key they were built with, so a replacement made on the side leaves every installed copy
+ * without updates (it happened to HQNote, Tablepad and Relaybase in 2026).
  */
 export function ensureOtaPrivateKeyHex() {
   loadMergedEnvIntoProcess();
 
-  let privateKeyHex = process.env[PRIVATE_KEY_VAR]?.trim().toLowerCase();
-  const embeddedPublic = readEmbeddedPublicKeyHex();
-
-  if (privateKeyHex) {
-    const derivedPublic = publicKeyHexFromSeed(privateKeyHex);
-    if (derivedPublic !== embeddedPublic) {
-      console.warn(
-        '[release-ota] env private key does not match crypto.rs — updating embedded public key',
-      );
-      writeEmbeddedPublicKeyHex(derivedPublic);
-    }
-    if (!existsSync(credentialsPath)) {
-      writeCredentialsFile(privateKeyHex, derivedPublic);
-      console.log(`[release-ota] saved signing key to .ota/${credentialsFile}`);
-    }
-    return privateKeyHex;
-  }
-
-  if (existsSync(credentialsPath)) {
-    const fromFile = parseEnvFile(credentialsPath)[PRIVATE_KEY_VAR]?.trim().toLowerCase();
-    if (fromFile) {
-      privateKeyHex = fromFile;
-      process.env[PRIVATE_KEY_VAR] = privateKeyHex;
-      const derivedPublic = publicKeyHexFromSeed(privateKeyHex);
-      if (derivedPublic !== embeddedPublic) {
-        throw new Error(
-          `\`.ota/${credentialsFile}\` does not match desktop/src-tauri/src/crypto.rs. ` +
-            `Restore the correct key or delete .ota/${credentialsFile} to regenerate (requires desktop rebuild).`,
-        );
-      }
-      return privateKeyHex;
-    }
-  }
-
-  console.log('[release-ota] no signing key found — generating Ed25519 keypair…');
-  const { privateKeyHex: generatedPrivate, publicKeyHex: generatedPublic } = generateKeyPairHex();
-
-  if (generatedPublic !== embeddedPublic) {
-    console.warn(
-      '[release-ota] updating OTA_PUBLIC_KEY_HEX in crypto.rs (rebuild __APP_NAME__ desktop for OTA verify)',
+  const privateKeyHex = process.env[PRIVATE_KEY_VAR]?.trim().toLowerCase();
+  if (!privateKeyHex) {
+    throw new Error(
+      `missing .ota/${credentialsFile} (${PRIVATE_KEY_VAR}). Restore it with envault restore, or for an app that has never shipped run scripts/create-ota-key.mjs. ` +
+        'Do not make a new key: installed launchers only accept bundles signed with the key in crypto.rs.',
     );
-    writeEmbeddedPublicKeyHex(generatedPublic);
   }
-
-  writeCredentialsFile(generatedPrivate, generatedPublic);
-  process.env[PRIVATE_KEY_VAR] = generatedPrivate;
-  console.log(`[release-ota] wrote .ota/${credentialsFile}`);
-  return generatedPrivate;
+  if (publicKeyHexFromSeed(privateKeyHex) !== readEmbeddedPublicKeyHex()) {
+    throw new Error(
+      `${PRIVATE_KEY_VAR} does not match OTA_PUBLIC_KEY_HEX in desktop/src-tauri/src/crypto.rs. ` +
+        `Restore the original .ota/${credentialsFile} from envault; crypto.rs is never changed to fit a key.`,
+    );
+  }
+  return privateKeyHex;
 }
